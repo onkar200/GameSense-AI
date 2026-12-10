@@ -1,14 +1,92 @@
 import re
 from difflib import get_close_matches
+from pathlib import Path
 
+import duckdb
 import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
+ROOT = Path(__file__).resolve().parents[1]
+FEATURE_DIR = ROOT / "data" / "features"
+
 
 # ==========================================================
-# 1. NLP INTENT RECOGNITION
+# 1. DUCKDB ANALYTICAL QUERY LAYER
+# ==========================================================
+
+class DuckDBQueryEngine:
+    """Fast in-memory SQL analytics over processed VCT feature tables."""
+
+    def __init__(self):
+        self.con = duckdb.connect(database=":memory:")
+        self._register_views()
+
+    def _register_views(self):
+        tables = {
+            "gti": "gamesense_gti.csv",
+            "paber": "gamesense_paber.csv",
+            "predictions": "gamesense_paber_predictions.csv",
+        }
+        for name, fname in tables.items():
+            path = FEATURE_DIR / fname
+            if path.exists():
+                safe_path = str(path).replace("\\", "/")
+                self.con.execute(
+                    f"CREATE OR REPLACE VIEW {name} AS SELECT * FROM read_csv_auto('{safe_path}', ignore_errors=True)"
+                )
+
+    def top_risk_players(self, limit: int = 5) -> str:
+        try:
+            df = self.con.execute(f"""
+                SELECT
+                    player_name AS player,
+                    COUNT(*) AS maps,
+                    ROUND(AVG(CAST(gti_score AS DOUBLE)), 2) AS avg_gti,
+                    ROUND(MAX(CAST(gti_score AS DOUBLE)), 2) AS peak_gti
+                FROM gti
+                WHERE player_name IS NOT NULL AND gti_score IS NOT NULL
+                GROUP BY player_name
+                HAVING COUNT(*) >= 5
+                ORDER BY avg_gti DESC
+                LIMIT {int(limit)}
+            """).df()
+            if df.empty:
+                return "No player records with ≥ 5 maps found in DuckDB."
+            lines = [
+                f"- **{r['player']}**: Avg GTI **{r['avg_gti']:.2f}** (Peak {r['peak_gti']:.1f} across {int(r['maps'])} maps)"
+                for _, r in df.iterrows()
+            ]
+            return "### Top Deterioration Risk Players (DuckDB Query · ≥ 5 Maps)\n\n" + "\n".join(lines)
+        except Exception as exc:
+            return f"DuckDB leaderboard query unavailable: {exc}"
+
+    def role_breakdown(self) -> str:
+        try:
+            df = self.con.execute("""
+                SELECT
+                    player_role AS role,
+                    COUNT(*) AS records,
+                    ROUND(AVG(CAST(gti_score AS DOUBLE)), 2) AS avg_gti
+                FROM gti
+                WHERE player_role IS NOT NULL AND gti_score IS NOT NULL
+                GROUP BY player_role
+                ORDER BY avg_gti DESC
+            """).df()
+            if df.empty:
+                return "Role breakdown unavailable."
+            lines = [
+                f"- **{r['role']}**: Avg GTI **{r['avg_gti']:.2f}** ({int(r['records'])} records)"
+                for _, r in df.iterrows()
+            ]
+            return "### Global Role Deterioration Breakdown (DuckDB)\n\n" + "\n".join(lines)
+        except Exception as exc:
+            return f"DuckDB role query unavailable: {exc}"
+
+
+# ==========================================================
+# 2. NLP INTENT RECOGNITION
 # ==========================================================
 
 INTENTS = {
@@ -68,6 +146,14 @@ INTENTS = {
         "analyse role performance",
         "how does this player perform in their role",
         "compare player role statistics",
+        "which role has the highest GTI",
+    ],
+    "leaderboard": [
+        "top players with highest GTI",
+        "who has the highest tilt index",
+        "show top at risk players",
+        "worst performing players overall",
+        "leaderboard of GTI scores",
     ],
     "recommendations": [
         "what should this player improve",
@@ -99,18 +185,13 @@ INTENTS = {
     ],
 }
 
-
 METRIC_ALIASES = {
     "ACS": ["acs", "combat score", "combat scoring"],
     "ADR": ["adr", "damage per round", "damage"],
     "KAST": ["kast"],
     "K/D Ratio": ["k/d", "kd ratio", "kill death ratio"],
     "Deaths": ["deaths", "death count"],
-    "First Death Rate": [
-        "first death",
-        "first deaths",
-        "opening deaths",
-    ],
+    "First Death Rate": ["first death", "first deaths", "opening deaths"],
     "Multikills": ["multikill", "multikills", "multi kills"],
 }
 
@@ -132,7 +213,6 @@ class GameSenseNLP:
             stop_words="english",
             sublinear_tf=True,
         )
-
         self.char_vectorizer = TfidfVectorizer(
             analyzer="char_wb",
             ngram_range=(3, 5),
@@ -154,7 +234,6 @@ class GameSenseNLP:
 
         word_scores = cosine_similarity(word_vec, self.word_matrix)[0]
         char_scores = cosine_similarity(char_vec, self.char_matrix)[0]
-
         scores = (0.65 * word_scores) + (0.35 * char_scores)
 
         intent_scores = {}
@@ -178,7 +257,7 @@ class GameSenseNLP:
 
 
 # ==========================================================
-# 2. ANALYTICS ENGINE
+# 3. ANALYTICS FUNCTIONS
 # ==========================================================
 
 def analyse_metric(report, metric_name):
@@ -191,11 +270,7 @@ def analyse_metric(report, metric_name):
 
     item = matches[0]
     pct = item["change_pct"]
-    change = (
-        f"{pct:+.2f}%"
-        if np.isfinite(pct)
-        else f"{item['deterioration']:+.2f} absolute change"
-    )
+    change = f"{pct:+.2f}%" if np.isfinite(pct) else f"{item['deterioration']:+.2f} absolute change"
 
     if item["deterioration"] > 0:
         status = "moved in an unfavourable direction"
@@ -224,48 +299,18 @@ def analyse_weaknesses(player, report):
     )
 
     if not weak:
-        return (
-            f"No deterioration was identified across the tracked metrics for **{player}**."
-        )
+        return f"No deterioration was identified across the tracked metrics for **{player}**."
 
     lines = []
     for item in weak[:4]:
         pct = item["change_pct"]
-        change = (
-            f"{pct:.2f}%"
-            if np.isfinite(pct)
-            else f"{item['deterioration']:.2f}"
-        )
+        change = f"{pct:.2f}%" if np.isfinite(pct) else f"{item['deterioration']:.2f}"
         lines.append(
             f"- **{item['metric']}**: {change} deterioration relative to baseline "
             f"({item['baseline']:.2f} → {item['recent']:.2f})."
         )
 
     return f"### Main areas to review for {player}\n\n" + "\n".join(lines)
-
-
-def analyse_map_role(player_df, group_column, score_column, label):
-    if not group_column or group_column not in player_df.columns or not score_column:
-        return f"{label} information is unavailable."
-
-    result = player_df.copy()
-    result[score_column] = pd.to_numeric(result[score_column], errors="coerce")
-
-    grouped = (
-        result.groupby(group_column)[score_column]
-        .agg(["mean", "count"])
-        .dropna()
-        .sort_values("mean", ascending=False)
-    )
-
-    if grouped.empty:
-        return f"No usable {label.lower()} records found."
-
-    lines = [
-        f"- **{name}**: average GTI {row['mean']:.2f} across {int(row['count'])} records."
-        for name, row in grouped.iterrows()
-    ]
-    return f"### {label} analysis\n\n" + "\n".join(lines)
 
 
 def analyse_map_stats(question, full_data, map_column, score_column, paber_column=None):
@@ -336,7 +381,6 @@ def compare_players(question, full_data, player_column, score_column, paber_colu
 
     found = [name for name in names if re.search(rf"\b{re.escape(name.lower())}\b", q)]
 
-    # Fuzzy fallback for tokens like "compare tenz and aspas"
     if len(found) < 2:
         tokens = re.findall(r"[a-zA-Z0-9_]{3,}", q)
         for tok in tokens:
@@ -346,7 +390,6 @@ def compare_players(question, full_data, player_column, score_column, paber_colu
             if matches and lower_map[matches[0]] not in found:
                 found.append(lower_map[matches[0]])
 
-    # If user says "compare this player with X", include the currently selected player
     if len(found) == 1 and active_player and active_player not in found:
         found.insert(0, active_player)
 
@@ -358,7 +401,6 @@ def compare_players(question, full_data, player_column, score_column, paber_colu
 
     selected = found[:2]
     lines = []
-
     for name in selected:
         subset = full_data[full_data[player_column].astype(str) == name]
         gti_avg = pd.to_numeric(subset[score_column], errors="coerce").mean()
@@ -383,10 +425,7 @@ def compare_players(question, full_data, player_column, score_column, paber_colu
 
 def analyse_next_map_risk(player, predictions_df, player_column):
     if predictions_df is None or predictions_df.empty:
-        return (
-            "Saved next-map model predictions (`gamesense_paber_predictions.csv`) "
-            "were not found in `data/features/`."
-        )
+        return "Saved next-map predictions (`gamesense_paber_predictions.csv`) not found."
 
     pred_player_col = next(
         (c for c in [player_column, "player_name", "player", "name"] if c and c in predictions_df.columns),
@@ -434,14 +473,9 @@ def analyse_next_map_risk(player, predictions_df, player_column):
         f"### Next-Map Risk Forecast: {player}\n\n"
         f"- **Latest holdout risk probability:** {pct_display:.1f}% ({tier})\n"
         f"- **Holdout series average:** {avg_display:.1f}% across {len(probs)} test observations\n\n"
-        "Generated by the combined **GTI + PABER** chronological holdout classifier. "
-        "Treat as an early-warning statistical signal rather than a deterministic outcome."
+        "Generated by the combined **GTI + PABER** chronological holdout classifier."
     )
 
-
-# ==========================================================
-# 3. RECOMMENDATION ENGINE
-# ==========================================================
 
 def generate_recommendations(report):
     if not report.get("ready"):
@@ -460,7 +494,6 @@ def generate_recommendations(report):
         )
 
     output = [f"**{item['metric']}**\n{item['advice']}" for item in weak[:3]]
-
     return (
         "### Suggested performance-review priorities\n\n"
         + "\n\n".join(output)
@@ -476,6 +509,7 @@ class GameSenseChatbot:
 
     def __init__(self):
         self.nlp = GameSenseNLP()
+        self.db = DuckDBQueryEngine()
 
     def answer(
         self,
@@ -505,26 +539,15 @@ class GameSenseChatbot:
 
         intent, _ = self.nlp.detect(question)
 
-        # Recognise a map name typed on its own
         if full_data is not None and not full_data.empty and map_column in full_data.columns:
             available_maps = full_data[map_column].dropna().astype(str).unique()
             if q in [m.lower().strip() for m in available_maps]:
                 intent = "map"
 
-        # Follow-up context
         follow_up = any(
             phrase in q
-            for phrase in [
-                "what about",
-                "and his",
-                "and her",
-                "explain that",
-                "tell me more",
-                "why is that",
-                "what else",
-            ]
+            for phrase in ["what about", "and his", "and her", "explain that", "tell me more", "why is that", "what else"]
         )
-
         if follow_up and previous_intent not in [None, "unknown"] and intent == "unknown":
             intent = previous_intent
 
@@ -532,13 +555,14 @@ class GameSenseChatbot:
         if metric:
             return analyse_metric(report, metric)
 
+        if intent == "leaderboard":
+            return self.db.top_risk_players(limit=5)
+
         if intent == "overview":
             if not report.get("ready"):
                 return report.get("message", "Insufficient data.")
-
             weak_count = sum(m["deterioration"] > 0 for m in report["metrics"])
             improving_count = sum(m["deterioration"] < 0 for m in report["metrics"])
-
             header = f"### Performance overview: {player}\n\n"
             gti_line = f"- Recent GTI: **{current_gti:.2f}/100**\n" if pd.notna(current_gti) else ""
             paber_line = (
@@ -561,7 +585,6 @@ class GameSenseChatbot:
         if intent == "gti":
             if pd.isna(current_gti):
                 return "A recent GTI score is unavailable."
-
             band = (
                 "Stable" if current_gti <= 25 else
                 "Mild Signs" if current_gti <= 50 else
@@ -578,45 +601,41 @@ class GameSenseChatbot:
             paber_text = (
                 f"**{player}'s recent average PABER: {current_paber:.2f}/100.**"
                 if pd.notna(current_paber)
-                else f"PABER is unavailable for **{player}**'s recent maps (insufficient baseline history)."
+                else f"PABER is unavailable for **{player}**'s recent maps."
             )
-            gti_text = (
-                f" Recent average GTI is **{current_gti:.2f}/100**."
-                if pd.notna(current_gti)
-                else ""
-            )
+            gti_text = f" Recent average GTI is **{current_gti:.2f}/100**." if pd.notna(current_gti) else ""
             return (
                 f"{paber_text}{gti_text}\n\n"
-                "PABER compares recent performance against a player-adaptive historical baseline, "
-                "complementing the rule-based GTI indicator."
+                "PABER compares recent performance against a player-adaptive historical baseline."
             )
 
         if intent == "trend":
             if not report.get("ready"):
                 return report.get("message", "Insufficient history.")
-
             weak = sum(m["deterioration"] > 0 for m in report["metrics"])
             improving = sum(m["deterioration"] < 0 for m in report["metrics"])
-
-            if weak > improving:
-                trend = "More tracked metrics are deteriorating than improving."
-            elif improving > weak:
-                trend = "More tracked metrics are improving than deteriorating."
-            else:
-                trend = "The tracked metrics show a mixed pattern."
-
-            return (
-                f"### Recent trend for {player}\n\n"
-                f"{trend}\n\n"
-                f"{report['message']}\n\n"
-                "This compares the latest three maps against earlier available history."
+            trend = (
+                "More tracked metrics are deteriorating than improving." if weak > improving
+                else "More tracked metrics are improving than deteriorating." if improving > weak
+                else "The tracked metrics show a mixed pattern."
             )
+            return f"### Recent trend for {player}\n\n{trend}\n\n{report['message']}"
 
         if intent == "map":
             return analyse_map_stats(question, full_data, map_column, score_column, paber_column)
 
         if intent == "role":
-            return analyse_map_role(player_df, role_column, score_column, "Role")
+            if "overall" in q or "global" in q or "highest" in q:
+                return self.db.role_breakdown()
+            if not role_column or role_column not in player_df.columns:
+                return self.db.role_breakdown()
+            df_r = player_df.copy()
+            df_r[score_column] = pd.to_numeric(df_r[score_column], errors="coerce")
+            grp = df_r.groupby(role_column)[score_column].agg(["mean", "count"]).dropna()
+            if grp.empty:
+                return self.db.role_breakdown()
+            lines = [f"- **{k}**: avg GTI **{v['mean']:.2f}** ({int(v['count'])} maps)" for k, v in grp.iterrows()]
+            return f"### Role Breakdown for {player}\n\n" + "\n".join(lines)
 
         if intent == "recommendations":
             return generate_recommendations(report)
@@ -637,16 +656,14 @@ class GameSenseChatbot:
                 "3. **GTI** computes a rule-based performance deterioration score (0–100).\n"
                 "4. **PABER** measures deviation against a player-adaptive historical baseline.\n"
                 "5. Chronological holdout evaluation (67 train series / 23 test series) validates "
-                "next-map deterioration risk with 3,000-resample bootstrap confidence intervals.\n\n"
-                "*Analyses observable match statistics only—never psychological state.*"
+                "next-map deterioration risk with 3,000-resample bootstrap confidence intervals."
             )
 
         return (
-            f"I'm analysing **{player}**. I can help with:\n\n"
-            "- Overall performance & recent trends\n"
-            "- Biggest weaknesses & metric changes (ACS, ADR, KAST, K/D, First Deaths)\n"
-            "- GTI, PABER, and Next-Map Risk forecasts\n"
-            "- Map and role breakdowns\n"
-            "- Player-to-player comparisons (e.g., *Compare TenZ and aspas*)\n"
-            "- Performance-review recommendations"
+            f"I'm analysing **{player}**. Try asking:\n\n"
+            "- *Give me an overall performance summary*\n"
+            "- *What are the biggest weaknesses?*\n"
+            "- *What is the next map risk?*\n"
+            "- *Show top at-risk players* (DuckDB leaderboard)\n"
+            "- *Compare TenZ and aspas*"
         )
