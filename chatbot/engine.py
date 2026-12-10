@@ -1,4 +1,3 @@
-
 import re
 from difflib import get_close_matches
 
@@ -50,6 +49,7 @@ INTENTS = {
         "what does PABER mean",
         "why is PABER different from GTI",
         "explain the player adaptive baseline",
+        "explain the GTI and PABER scores",
     ],
     "trend": [
         "is the player improving",
@@ -87,6 +87,7 @@ INTENTS = {
         "what does the prediction model say",
         "predict poor performance on the next map",
         "what is the next map prediction",
+        "will this player struggle next map",
     ],
     "methodology": [
         "how does GameSense AI work",
@@ -117,7 +118,6 @@ METRIC_ALIASES = {
 class GameSenseNLP:
 
     def __init__(self):
-
         self.labels = []
         self.examples = []
 
@@ -138,53 +138,30 @@ class GameSenseNLP:
             ngram_range=(3, 5),
         )
 
-        self.word_matrix = self.vectorizer.fit_transform(
-            self.examples
-        )
-
-        self.char_matrix = self.char_vectorizer.fit_transform(
-            self.examples
-        )
+        self.word_matrix = self.vectorizer.fit_transform(self.examples)
+        self.char_matrix = self.char_vectorizer.fit_transform(self.examples)
 
     def detect(self, question):
-
         q = question.lower().strip()
-
         if not q:
             return "unknown", 0.0
 
-        # Strong intent indicators
         if "compare" in q or "versus" in q or " vs " in f" {q} ":
             return "comparison", 1.0
 
         word_vec = self.vectorizer.transform([q])
         char_vec = self.char_vectorizer.transform([q])
 
-        word_scores = cosine_similarity(
-            word_vec, self.word_matrix
-        )[0]
+        word_scores = cosine_similarity(word_vec, self.word_matrix)[0]
+        char_scores = cosine_similarity(char_vec, self.char_matrix)[0]
 
-        char_scores = cosine_similarity(
-            char_vec, self.char_matrix
-        )[0]
-
-        # Combine word and character similarity
         scores = (0.65 * word_scores) + (0.35 * char_scores)
 
-        # Use the best matching example for each intent
         intent_scores = {}
-
         for index, intent in enumerate(self.labels):
-            intent_scores[intent] = max(
-                intent_scores.get(intent, 0),
-                scores[index],
-            )
+            intent_scores[intent] = max(intent_scores.get(intent, 0), scores[index])
 
-        best_intent = max(
-            intent_scores,
-            key=intent_scores.get,
-        )
-
+        best_intent = max(intent_scores, key=intent_scores.get)
         confidence = float(intent_scores[best_intent])
 
         if confidence < 0.12:
@@ -193,13 +170,10 @@ class GameSenseNLP:
         return best_intent, confidence
 
     def detect_metric(self, question):
-
         q = question.lower()
-
         for metric, aliases in METRIC_ALIASES.items():
             if any(alias in q for alias in aliases):
                 return metric
-
         return None
 
 
@@ -208,22 +182,15 @@ class GameSenseNLP:
 # ==========================================================
 
 def analyse_metric(report, metric_name):
-
     if not report.get("ready"):
         return report.get("message", "Insufficient history.")
 
-    matches = [
-        item for item in report["metrics"]
-        if item["metric"] == metric_name
-    ]
-
+    matches = [item for item in report["metrics"] if item["metric"] == metric_name]
     if not matches:
         return f"{metric_name} is unavailable for this player."
 
     item = matches[0]
-
     pct = item["change_pct"]
-
     change = (
         f"{pct:+.2f}%"
         if np.isfinite(pct)
@@ -240,106 +207,68 @@ def analyse_metric(report, metric_name):
     return (
         f"**{metric_name} analysis**\n\n"
         f"- Historical baseline: {item['baseline']:.2f}\n"
-        f"- Recent average: {item['recent']:.2f}\n"
-        f"- Change: {change}\n\n"
-        f"This metric {status} compared with the earlier "
-        "player baseline."
+        f"- Recent 3-map average: {item['recent']:.2f}\n"
+        f"- Deterioration delta: {change}\n\n"
+        f"This metric {status} compared with the earlier player baseline."
     )
 
 
 def analyse_weaknesses(player, report):
-
     if not report.get("ready"):
         return report.get("message", "Insufficient history.")
 
     weak = sorted(
-        [
-            m for m in report["metrics"]
-            if m["deterioration"] > 0
-        ],
+        [m for m in report["metrics"] if m["deterioration"] > 0],
         key=lambda x: x["rank_score"],
         reverse=True,
     )
 
     if not weak:
         return (
-            f"No deterioration was identified across the "
-            f"tracked metrics for **{player}**."
+            f"No deterioration was identified across the tracked metrics for **{player}**."
         )
 
     lines = []
-
     for item in weak[:4]:
         pct = item["change_pct"]
-
         change = (
             f"{pct:.2f}%"
             if np.isfinite(pct)
             else f"{item['deterioration']:.2f}"
         )
-
         lines.append(
-            f"- **{item['metric']}**: {change} deterioration "
-            f"relative to baseline."
+            f"- **{item['metric']}**: {change} deterioration relative to baseline "
+            f"({item['baseline']:.2f} → {item['recent']:.2f})."
         )
 
-    return (
-        f"### Main areas to review for {player}\n\n"
-        + "\n".join(lines)
-    )
+    return f"### Main areas to review for {player}\n\n" + "\n".join(lines)
 
 
-def analyse_map_role(
-    player_df,
-    group_column,
-    score_column,
-    label,
-):
-
-    if (
-        not group_column
-        or group_column not in player_df.columns
-        or not score_column
-    ):
+def analyse_map_role(player_df, group_column, score_column, label):
+    if not group_column or group_column not in player_df.columns or not score_column:
         return f"{label} information is unavailable."
 
     result = player_df.copy()
-
-    result[score_column] = pd.to_numeric(
-        result[score_column],
-        errors="coerce",
-    )
+    result[score_column] = pd.to_numeric(result[score_column], errors="coerce")
 
     grouped = (
         result.groupby(group_column)[score_column]
         .agg(["mean", "count"])
         .dropna()
-        .sort_values("mean")
+        .sort_values("mean", ascending=False)
     )
 
     if grouped.empty:
         return f"No usable {label.lower()} records found."
 
-    lines = []
+    lines = [
+        f"- **{name}**: average GTI {row['mean']:.2f} across {int(row['count'])} records."
+        for name, row in grouped.iterrows()
+    ]
+    return f"### {label} analysis\n\n" + "\n".join(lines)
 
-    for name, row in grouped.iterrows():
-        lines.append(
-            f"- **{name}**: average GTI "
-            f"{row['mean']:.2f} across {int(row['count'])} records."
-        )
 
-    return (
-        f"### {label} analysis\n\n"
-        + "\n".join(lines)
-    )
-
-def analyse_map_stats(
-    question,
-    full_data,
-    map_column,
-    score_column,
-    paber_column=None,
-):
+def analyse_map_stats(question, full_data, map_column, score_column, paber_column=None):
     if (
         full_data.empty
         or not map_column
@@ -349,38 +278,21 @@ def analyse_map_stats(
         return "Map analysis data is unavailable."
 
     df = full_data.copy()
-
-    df[score_column] = pd.to_numeric(
-        df[score_column], errors="coerce"
-    )
+    df[score_column] = pd.to_numeric(df[score_column], errors="coerce")
 
     if paber_column and paber_column in df.columns:
-        df[paber_column] = pd.to_numeric(
-            df[paber_column], errors="coerce"
-        )
+        df[paber_column] = pd.to_numeric(df[paber_column], errors="coerce")
 
-    # Find the map mentioned in the question, if any.
     maps = df[map_column].dropna().astype(str).unique()
-
-    selected_map = next(
-        (m for m in maps if m.lower() in question.lower()),
-        None,
-    )
+    selected_map = next((m for m in maps if m.lower() in question.lower()), None)
 
     if selected_map:
-        df = df[
-            df[map_column].astype(str).str.lower()
-            == selected_map.lower()
-        ]
+        df = df[df[map_column].astype(str).str.lower() == selected_map.lower()]
 
     grouped = df.groupby(map_column)
-
-    summary = grouped[score_column].agg(
-        ["mean", "count"]
-    ).rename(columns={
-        "mean": "avg_gti",
-        "count": "records",
-    })
+    summary = grouped[score_column].agg(["mean", "count"]).rename(
+        columns={"mean": "avg_gti", "count": "records"}
+    )
 
     if paber_column and paber_column in df.columns:
         summary["avg_paber"] = grouped[paber_column].mean()
@@ -393,137 +305,137 @@ def analyse_map_stats(
             aggfunc="count",
             fill_value=0,
         )
-
         summary["wins"] = results.get("Win", 0)
         summary["losses"] = results.get("Loss", 0)
-
         total = summary["wins"] + summary["losses"]
-
-        summary["win_rate"] = (
-            summary["wins"] / total.replace(0, np.nan) * 100
-        )
+        summary["win_rate"] = summary["wins"] / total.replace(0, np.nan) * 100
 
     if summary.empty:
         return "No map records found."
 
     lines = []
-
     for name, row in summary.iterrows():
-        line = (
-            f"- **{name}**: Average GTI "
-            f"{row['avg_gti']:.2f}, "
-            f"{int(row['records'])} records"
-        )
-
-        if "avg_paber" in summary.columns:
-            if pd.notna(row["avg_paber"]):
-                line += f", Average PABER {row['avg_paber']:.2f}"
-
-        if "win_rate" in summary.columns:
-            line += (
-                f", Wins {int(row['wins'])}, "
-                f"Losses {int(row['losses'])}, "
-                f"Win rate {row['win_rate']:.1f}%"
-            )
-
+        line = f"- **{name}**: Avg GTI {row['avg_gti']:.2f} ({int(row['records'])} records)"
+        if "avg_paber" in summary.columns and pd.notna(row["avg_paber"]):
+            line += f", Avg PABER {row['avg_paber']:.2f}"
+        if "win_rate" in summary.columns and pd.notna(row["win_rate"]):
+            line += f", Win rate {row['win_rate']:.1f}% ({int(row['wins'])}W-{int(row['losses'])}L)"
         lines.append(line)
 
-    heading = (
-        f"### Analysis for {selected_map}"
-        if selected_map
-        else "### Overall Map Analysis"
-    )
-
+    heading = f"### Analysis for {selected_map}" if selected_map else "### Overall Map Analysis"
     return heading + "\n\n" + "\n".join(lines)
 
-def compare_players(
-    question,
-    full_data,
-    player_column,
-    score_column,
-    paber_column=None,
-):
 
-    if (
-        full_data.empty
-        or not player_column
-        or player_column not in full_data.columns
-    ):
+def compare_players(question, full_data, player_column, score_column, paber_column=None, active_player=None):
+    if full_data.empty or not player_column or player_column not in full_data.columns:
         return "Player comparison data is unavailable."
 
-    names = (
-        full_data[player_column]
-        .dropna()
-        .astype(str)
-        .unique()
-        .tolist()
-    )
-
+    names = full_data[player_column].dropna().astype(str).unique().tolist()
+    lower_map = {n.lower(): n for n in names}
     q = question.lower()
 
-    found = [
-        name for name in names
-        if name.lower() in q
-    ]
+    found = [name for name in names if re.search(rf"\b{re.escape(name.lower())}\b", q)]
+
+    # Fuzzy fallback for tokens like "compare tenz and aspas"
+    if len(found) < 2:
+        tokens = re.findall(r"[a-zA-Z0-9_]{3,}", q)
+        for tok in tokens:
+            if tok in {"compare", "versus", "with", "player", "stats", "better", "who"}:
+                continue
+            matches = get_close_matches(tok, list(lower_map.keys()), n=1, cutoff=0.82)
+            if matches and lower_map[matches[0]] not in found:
+                found.append(lower_map[matches[0]])
+
+    # If user says "compare this player with X", include the currently selected player
+    if len(found) == 1 and active_player and active_player not in found:
+        found.insert(0, active_player)
 
     if len(found) < 2:
         return (
             "Please mention both player names in your question. "
-            "For example: Compare TenZ and aspas."
+            "For example: *Compare TenZ and aspas*."
         )
 
     selected = found[:2]
-
-    results = []
+    lines = []
 
     for name in selected:
-
-        subset = full_data[
-            full_data[player_column].astype(str) == name
-        ]
-
-        gti_avg = pd.to_numeric(
-            subset[score_column], errors="coerce"
-        ).mean()
-
+        subset = full_data[full_data[player_column].astype(str) == name]
+        gti_avg = pd.to_numeric(subset[score_column], errors="coerce").mean()
         paber_avg = (
-            pd.to_numeric(
-                subset[paber_column], errors="coerce"
-            ).mean()
+            pd.to_numeric(subset[paber_column], errors="coerce").mean()
             if paber_column and paber_column in subset.columns
             else np.nan
         )
-
-        results.append({
-            "player": name,
-            "gti": gti_avg,
-            "paber": paber_avg,
-            "records": len(subset),
-        })
-
-    lines = []
-
-    for item in results:
-
-        paber_text = (
-            f"{item['paber']:.2f}"
-            if pd.notna(item["paber"])
-            else "Unavailable"
-        )
-
+        paber_text = f"{paber_avg:.2f}" if pd.notna(paber_avg) else "Unavailable"
         lines.append(
-            f"**{item['player']}**\n"
-            f"- Average GTI: {item['gti']:.2f}\n"
-            f"- Average PABER: {paber_text}\n"
-            f"- Records: {item['records']}"
+            f"**{name}** ({len(subset)} records)\n"
+            f"- Average GTI: {gti_avg:.2f}/100\n"
+            f"- Average PABER: {paber_text}/100"
         )
 
     return (
-        "### Player comparison\n\n"
+        "### Player Comparison\n\n"
         + "\n\n".join(lines)
-        + "\n\nLower average GTI/PABER indicates a lower "
-        "recorded deterioration score. This is not a direct "
-        "measure of overall player skill."
+        + "\n\n*Lower GTI/PABER indicates fewer recorded deterioration signals, not overall player skill.*"
+    )
+
+
+def analyse_next_map_risk(player, predictions_df, player_column):
+    if predictions_df is None or predictions_df.empty:
+        return (
+            "Saved next-map model predictions (`gamesense_paber_predictions.csv`) "
+            "were not found in `data/features/`."
+        )
+
+    pred_player_col = next(
+        (c for c in [player_column, "player_name", "player", "name"] if c and c in predictions_df.columns),
+        None,
+    )
+    prob_col = next(
+        (
+            c
+            for c in predictions_df.columns
+            if any(k in c.lower() for k in ["prob", "pred", "risk", "score"])
+            and pd.api.types.is_numeric_dtype(predictions_df[c])
+        ),
+        None,
+    )
+
+    if not pred_player_col or not prob_col:
+        return "Next-map prediction columns could not be matched automatically."
+
+    sub = predictions_df[
+        predictions_df[pred_player_col].astype(str).str.lower() == str(player).lower()
+    ].copy()
+
+    if sub.empty:
+        return (
+            f"**{player}** does not appear in the chronological holdout test split "
+            f"(`gamesense_paber_predictions.csv` covers the 23 test-set series)."
+        )
+
+    probs = pd.to_numeric(sub[prob_col], errors="coerce").dropna()
+    if probs.empty:
+        return f"No valid next-map risk probabilities recorded for **{player}**."
+
+    latest_prob = float(probs.iloc[-1])
+    avg_prob = float(probs.mean())
+    pct_display = latest_prob * 100 if latest_prob <= 1.0 else latest_prob
+    avg_display = avg_prob * 100 if avg_prob <= 1.0 else avg_prob
+
+    tier = (
+        "Elevated Risk" if pct_display >= 55 else
+        "Moderate Watch" if pct_display >= 42 else
+        "Low Risk"
+    )
+
+    return (
+        f"### Next-Map Risk Forecast: {player}\n\n"
+        f"- **Latest holdout risk probability:** {pct_display:.1f}% ({tier})\n"
+        f"- **Holdout series average:** {avg_display:.1f}% across {len(probs)} test observations\n\n"
+        "Generated by the combined **GTI + PABER** chronological holdout classifier. "
+        "Treat as an early-warning statistical signal rather than a deterministic outcome."
     )
 
 
@@ -532,39 +444,27 @@ def compare_players(
 # ==========================================================
 
 def generate_recommendations(report):
-
     if not report.get("ready"):
         return report.get("message", "Insufficient history.")
 
     weak = sorted(
-        [
-            item for item in report["metrics"]
-            if item["deterioration"] > 0
-        ],
+        [item for item in report["metrics"] if item["deterioration"] > 0],
         key=lambda x: x["rank_score"],
         reverse=True,
     )
 
     if not weak:
         return (
-            "No specific deterioration-based recommendation "
-            "was triggered by the available metrics. "
+            "No specific deterioration-based recommendation was triggered by the available metrics. "
             "Continue monitoring future maps."
         )
 
-    output = []
-
-    for item in weak[:3]:
-        output.append(
-            f"**{item['metric']}**\n"
-            f"{item['advice']}"
-        )
+    output = [f"**{item['metric']}**\n{item['advice']}" for item in weak[:3]]
 
     return (
         "### Suggested performance-review priorities\n\n"
         + "\n\n".join(output)
-        + "\n\nThese are statistical review suggestions, "
-        "not proof of the cause of a performance change."
+        + "\n\n*Statistical review suggestions only—not proof of the underlying cause.*"
     )
 
 
@@ -591,40 +491,25 @@ class GameSenseChatbot:
         map_column=None,
         role_column=None,
         paber_column=None,
+        predictions_df=None,
         history=None,
     ):
-
         q = question.lower().strip()
 
         previous_intent = None
-
         if history:
             for message in reversed(history):
                 if message.get("role") == "user":
-                    previous_intent, _ = self.nlp.detect(
-                        message.get("content", "")
-                    )
+                    previous_intent, _ = self.nlp.detect(message.get("content", ""))
                     break
 
-        intent, confidence = self.nlp.detect(question)
+        intent, _ = self.nlp.detect(question)
 
-
- # Recognise a map name typed on its own
-        if (
-            full_data is not None
-            and not full_data.empty
-            and map_column in full_data.columns
-        ):
-            available_maps = (
-                full_data[map_column]
-                .dropna()
-                .astype(str)
-                .unique()
-            )
-
+        # Recognise a map name typed on its own
+        if full_data is not None and not full_data.empty and map_column in full_data.columns:
+            available_maps = full_data[map_column].dropna().astype(str).unique()
             if q in [m.lower().strip() for m in available_maps]:
                 intent = "map"
-
 
         # Follow-up context
         follow_up = any(
@@ -640,53 +525,40 @@ class GameSenseChatbot:
             ]
         )
 
-        if follow_up and previous_intent not in [None, "unknown"]:
-            if intent == "unknown":
-                intent = previous_intent
+        if follow_up and previous_intent not in [None, "unknown"] and intent == "unknown":
+            intent = previous_intent
 
-        # Metric-specific question
         metric = self.nlp.detect_metric(question)
-
         if metric:
             return analyse_metric(report, metric)
 
         if intent == "overview":
-
             if not report.get("ready"):
                 return report.get("message", "Insufficient data.")
 
-            weak_count = sum(
-                m["deterioration"] > 0
-                for m in report["metrics"]
-            )
+            weak_count = sum(m["deterioration"] > 0 for m in report["metrics"])
+            improving_count = sum(m["deterioration"] < 0 for m in report["metrics"])
 
-            improving_count = sum(
-                m["deterioration"] < 0
-                for m in report["metrics"]
-            )
-
-            return (
-                f"### Performance overview: {player}\n\n"
-                f"- Recent GTI: "
-                f"{current_gti:.2f}/100\n"
-                if pd.notna(current_gti)
-                else f"### Performance overview: {player}\n\n"
-            ) + (
-                f"- Recent PABER: "
-                f"{current_paber:.2f}/100\n"
+            header = f"### Performance overview: {player}\n\n"
+            gti_line = f"- Recent GTI: **{current_gti:.2f}/100**\n" if pd.notna(current_gti) else ""
+            paber_line = (
+                f"- Recent PABER: **{current_paber:.2f}/100**\n"
                 if pd.notna(current_paber)
                 else "- Recent PABER: unavailable\n"
-            ) + (
-                f"- Metrics moving unfavourably: {weak_count}\n"
-                f"- Metrics improving: {improving_count}\n\n"
-                f"{report['message']}"
+            )
+            return (
+                header
+                + gti_line
+                + paber_line
+                + f"- Metrics moving unfavourably: {weak_count}\n"
+                + f"- Metrics improving: {improving_count}\n\n"
+                + f"{report['message']}"
             )
 
         if intent == "weaknesses":
             return analyse_weaknesses(player, report)
 
         if intent == "gti":
-
             if pd.isna(current_gti):
                 return "A recent GTI score is unavailable."
 
@@ -696,42 +568,35 @@ class GameSenseChatbot:
                 "Elevated" if current_gti <= 75 else
                 "Strong Potential Tilt"
             )
-
             return (
-                f"**{player}'s recent average GTI: "
-                f"{current_gti:.2f}/100 ({band}).**\n\n"
-                "GTI is a rule-based indicator using changes "
-                "in recorded performance metrics. It is not "
-                "a measurement of actual psychological tilt."
+                f"**{player}'s recent average GTI: {current_gti:.2f}/100 ({band}).**\n\n"
+                "GTI is a rule-based indicator using changes in recorded performance metrics. "
+                "It is not a measurement of actual psychological tilt."
             )
 
         if intent == "paber":
-
-            if pd.isna(current_paber):
-                return "PABER is unavailable for the recent maps."
-
+            paber_text = (
+                f"**{player}'s recent average PABER: {current_paber:.2f}/100.**"
+                if pd.notna(current_paber)
+                else f"PABER is unavailable for **{player}**'s recent maps (insufficient baseline history)."
+            )
+            gti_text = (
+                f" Recent average GTI is **{current_gti:.2f}/100**."
+                if pd.notna(current_gti)
+                else ""
+            )
             return (
-                f"**{player}'s recent average PABER: "
-                f"{current_paber:.2f}/100.**\n\n"
-                "PABER compares performance with a "
-                "player-adaptive historical baseline. "
-                "It is a statistical deterioration indicator."
+                f"{paber_text}{gti_text}\n\n"
+                "PABER compares recent performance against a player-adaptive historical baseline, "
+                "complementing the rule-based GTI indicator."
             )
 
         if intent == "trend":
-
             if not report.get("ready"):
                 return report.get("message", "Insufficient history.")
 
-            weak = sum(
-                m["deterioration"] > 0
-                for m in report["metrics"]
-            )
-
-            improving = sum(
-                m["deterioration"] < 0
-                for m in report["metrics"]
-            )
+            weak = sum(m["deterioration"] > 0 for m in report["metrics"])
+            improving = sum(m["deterioration"] < 0 for m in report["metrics"])
 
             if weak > improving:
                 trend = "More tracked metrics are deteriorating than improving."
@@ -744,72 +609,44 @@ class GameSenseChatbot:
                 f"### Recent trend for {player}\n\n"
                 f"{trend}\n\n"
                 f"{report['message']}\n\n"
-                "This compares the latest three maps against "
-                "earlier available history."
+                "This compares the latest three maps against earlier available history."
             )
 
         if intent == "map":
-         return analyse_map_stats(
-        question,
-        full_data,
-        map_column,
-        score_column,
-        paber_column,
-           )
+            return analyse_map_stats(question, full_data, map_column, score_column, paber_column)
 
         if intent == "role":
-            return analyse_map_role(
-                player_df,
-                role_column,
-                score_column,
-                "Role",
-            )
+            return analyse_map_role(player_df, role_column, score_column, "Role")
 
         if intent == "recommendations":
             return generate_recommendations(report)
 
         if intent == "comparison":
             return compare_players(
-                question,
-                full_data,
-                player_column,
-                score_column,
-                paber_column,
+                question, full_data, player_column, score_column, paber_column, active_player=player
             )
 
         if intent == "next_risk":
-            return (
-                "The next-map risk model is a separate prediction "
-                "task. Its saved prediction output is not connected "
-                "to this chatbot response yet. I won't invent a "
-                "risk probability."
-            )
+            return analyse_next_map_risk(player, predictions_df, player_column)
 
         if intent == "methodology":
             return (
-                "### GameSense AI methodology\n\n"
-                "1. Historical VCT player-map data is prepared.\n"
-                "2. Map-level performance features are engineered.\n"
-                "3. GTI calculates rule-based deterioration.\n"
-                "4. PABER compares performance against a "
-                "player-adaptive baseline.\n"
-                "5. Validation links current-map signals to "
-                "the next map's performance outcome.\n"
-                "6. Machine-learning models are evaluated using "
-                "a chronological holdout.\n\n"
-                "The project analyses observable performance "
-                "patterns, not a player's actual mental state."
+                "### GameSense AI Methodology\n\n"
+                "1. Historical VCT player-map data is extracted and standardized.\n"
+                "2. Map, role, and death-contribution features are engineered.\n"
+                "3. **GTI** computes a rule-based performance deterioration score (0–100).\n"
+                "4. **PABER** measures deviation against a player-adaptive historical baseline.\n"
+                "5. Chronological holdout evaluation (67 train series / 23 test series) validates "
+                "next-map deterioration risk with 3,000-resample bootstrap confidence intervals.\n\n"
+                "*Analyses observable match statistics only—never psychological state.*"
             )
 
         return (
             f"I'm analysing **{player}**. I can help with:\n\n"
-            "- Overall performance\n"
-            "- Weaknesses and metric changes\n"
-            "- GTI and PABER explanations\n"
-            "- Performance trends\n"
-            "- Map and role analysis\n"
-            "- Player comparisons\n"
-            "- Improvement recommendations\n"
-            "- Project methodology\n\n"
-            "Try asking your question in another way."
+            "- Overall performance & recent trends\n"
+            "- Biggest weaknesses & metric changes (ACS, ADR, KAST, K/D, First Deaths)\n"
+            "- GTI, PABER, and Next-Map Risk forecasts\n"
+            "- Map and role breakdowns\n"
+            "- Player-to-player comparisons (e.g., *Compare TenZ and aspas*)\n"
+            "- Performance-review recommendations"
         )
